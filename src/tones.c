@@ -168,22 +168,31 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 		if (!goertzel_push(&t->g, sample, &mag))
 			continue;
 
-		// Feed the envelope magnitude to the decoder.
-		char c = cw_decode_push(&t->dec, (float)mag);
+		// Decide whether this envelope sample is genuine keying or post-signal
+		// noise. Once a tone has established a mark level, a sample well below a
+		// fraction of that level is silence/noise -- feed the decoder a hard
+		// zero so it reads clean space (flushes any pending char and idles)
+		// rather than letting noise ride the stale adapted threshold and decode
+		// into garbage after the real signal stops. This is what made a tone
+		// keep emitting junk after the operator stopped sending.
+		float fed = (float)mag;
+		bool established = t->dec.mark_level > 4.0f * t->dec.noise_level
+		                && t->dec.mark_level > 1e-6f;
+		if (established && (float)mag < 0.25f * t->dec.mark_level)
+			fed = 0.0f;                       // treat as clean silence
+
+		char c = cw_decode_push(&t->dec, fed);
 		if (c) {
 			text_append(t, c);
 			if (c != ' ' && c != '?')
 				t->decoded_chars++;       // count only real, resolved chars
 		}
 
-		// Keep the tone alive while there is signal activity, not only when a
-		// character completes. The decoder's mark/noise trackers define the
-		// keyed level; any envelope sample above the midpoint counts as
-		// activity. Without this a station still being decoded (mid-acquisition
-		// or sending long marks) would age out and be evicted before it locks.
-		float mid = t->dec.noise_level
-		          + 0.5f * (t->dec.mark_level - t->dec.noise_level);
-		if ((float)mag > mid && t->dec.mark_level > t->dec.noise_level)
+		// Update activity only on genuine keying (a sample near the mark level),
+		// NOT on post-signal noise. This lets the tone go quiet when the signal
+		// stops so detection retires it normally instead of the noise tail
+		// keeping it alive in a garbage-producing limbo.
+		if (established && (float)mag > 0.5f * t->dec.mark_level)
 			t->last_activity_ms = now_ms;
 	}
 
