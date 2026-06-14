@@ -84,7 +84,7 @@ void tones_init(tone_pool *p, double center_hz, double work_rate, double span_hz
 // Spawn / find / evict, keyed by FFT bin.
 //
 
-tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin);
+tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms);
 tone *tones_find(tone_pool *p, uint32_t bin);
 void  tones_evict(tone_pool *p, uint32_t bin);
 

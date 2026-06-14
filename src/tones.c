@@ -87,7 +87,7 @@ tone *tones_find(tone_pool *p, uint32_t bin)
 	return NULL;
 }
 
-tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin)
+tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
 {
 	tone *existing = tones_find(p, bin);
 	if (existing)
@@ -101,6 +101,7 @@ tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin)
 		t->used    = true;
 		t->freq_hz = freq_hz;
 		t->bin     = bin;
+		t->last_activity_ms = now_ms;     // born now; do not evict immediately
 		goertzel_set(&t->g, freq_hz - p->center_hz, p->work_rate, p->goertzel_n);
 		cw_decode_init(&t->dec, p->env_rate_hz);
 		return t;
@@ -151,10 +152,18 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 
 		// Feed the envelope magnitude to the decoder.
 		char c = cw_decode_push(&t->dec, (float)mag);
-		if (c) {
+		if (c)
 			text_append(t, c);
+
+		// Keep the tone alive while there is signal activity, not only when a
+		// character completes. The decoder's mark/noise trackers define the
+		// keyed level; any envelope sample above the midpoint counts as
+		// activity. Without this a station still being decoded (mid-acquisition
+		// or sending long marks) would age out and be evicted before it locks.
+		float mid = t->dec.noise_level
+		          + 0.5f * (t->dec.mark_level - t->dec.noise_level);
+		if ((float)mag > mid && t->dec.mark_level > t->dec.noise_level)
 			t->last_activity_ms = now_ms;
-		}
 	}
 
 	// Silence eviction.

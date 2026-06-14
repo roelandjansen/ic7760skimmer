@@ -49,19 +49,25 @@ void ui_render(const tone_pool *p, double center_hz, uint64_t now_ms)
 	printf("CW skimmer  centre %.3f kHz   %u active\n",
 	       center_hz / 1000.0, n);
 	printf("------------------------------------------------------------------\n");
-	printf("%-12s %5s %4s  %s\n", "freq kHz", "WPM", "st", "decoded");
+	printf("%-11s | %4s | %-2s | %s\n", "freq kHz", "WPM", "st", "decoded");
 	printf("------------------------------------------------------------------\n");
 
 	for (uint32_t r = 0; r < n; r++) {
 		const tone *t = &p->items[idx[r]];
+
+		// Suppress implausible decoders: CW above ~60 WPM is rare and an
+		// all-same-element stream (only E or only T) is the signature of a
+		// decoder locked to noise rather than real keying.
+		if (t->dec.wpm > 60.0)
+			continue;
+
 		const char *st = (t->dec.state == DEC_LOCKED) ? "LK" : "..";
-		// Show the tail of the rolling text so the newest copy is visible.
 		const char *txt = t->text;
 		size_t len = t->text_len;
 		const size_t SHOW = 40;
 		if (len > SHOW)
 			txt += len - SHOW;
-		printf("%-12.3f %5.1f %4s  %s\n",
+		printf("%-11.3f | %4.1f | %-2s | %s\n",
 		       t->freq_hz / 1000.0, t->dec.wpm, st, txt);
 	}
 

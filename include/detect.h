@@ -20,9 +20,31 @@
 // Hysteresis / threshold tunables
 //
 
-#define DET_SPAWN_FRAMES   3       // frames above floor to mark a bin active
-#define DET_RETIRE_FRAMES  8       // frames below floor to clear it
-#define DET_SNR_DB         8.0     // dB above adaptive floor to count as signal
+// Detection threshold and the leaky activity accumulator that tolerates CW
+// keying. A bin is "over" when it stands DET_SNR_DB above its adaptive floor.
+// Over-frames charge the accumulator, under-frames discharge it more slowly;
+// the bin activates at DET_SPAWN_LEVEL and retires at DET_RETIRE_LEVEL. This
+// lets a keyed signal (over threshold only during marks) accumulate and hold,
+// while brief noise excursions never reach the spawn level.
+//
+
+#define DET_SNR_DB        8.0f    // dB above adaptive floor to count as signal
+#define DET_CHARGE        1.0f    // accumulator gain per over-threshold frame
+#define DET_DISCHARGE     0.3f    // accumulator loss per under-threshold frame
+#define DET_ACT_MAX       6.0f    // accumulator ceiling (bounds hold time)
+#define DET_SPAWN_LEVEL   3.0f    // activate a bin at/above this charge
+#define DET_RETIRE_LEVEL  0.5f    // deactivate a bin at/below this charge
+
+//
+// Local-maximum guard: a bin may spawn only if its smoothed level is the
+// highest within +/- DET_PEAK_GUARD bins. This collapses one strong signal's
+// spectral skirts (which monotonically descend from the carrier peak) into a
+// single tone, while two distinct stations -- each its own local maximum with
+// a valley between -- both still spawn. The neighbourhood bounds how close two
+// peaks may be and still be separated.
+//
+
+#define DET_PEAK_GUARD    8       // +/- bins for the local-maximum test
 
 //
 // Per-bin tracking state.
@@ -30,8 +52,8 @@
 
 typedef struct {
 	float    floor_db;        // adaptive noise floor for this bin
-	uint16_t above;           // consecutive frames above threshold
-	uint16_t below;           // consecutive frames below threshold
+	float    activity;        // leaky accumulator of over-threshold frames
+	float    level;           // smoothed over-floor excess, for local-max test
 	bool     active;          // currently considered a tone
 } det_bin;
 
@@ -44,6 +66,8 @@ typedef struct {
 	double   center_hz;
 	double   work_rate;       // baseband sample rate feeding the FFT
 	det_bin *bins;
+	bool     seeded;          // first frame seeds the floors directly
+	uint32_t warmup;          // frames remaining before spawning is armed
 } detector;
 
 //

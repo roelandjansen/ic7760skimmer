@@ -101,6 +101,7 @@ static void usage(const char *me)
 	printf("  -s HZ       span / decode width (default: %.0f, max %.0f)\n",
 	       DEFAULT_SPAN_HZ, MAX_SPAN_HZ);
 	printf("  -a K=V      extra Soapy device arg (e.g. band=sub)\n");
+	printf("  -v          verbose diagnostics to stderr (no table)\n");
 	printf("  -h          this help\n");
 }
 
@@ -110,14 +111,16 @@ int main(int argc, char **argv)
 	const char *extra  = NULL;
 	double freq_hz     = DEFAULT_FREQ_HZ;
 	double span_hz     = DEFAULT_SPAN_HZ;
+	bool   verbose     = false;
 
 	int opt;
-	while ((opt = getopt(argc, argv, "d:f:s:a:h")) != -1) {
+	while ((opt = getopt(argc, argv, "d:f:s:a:vh")) != -1) {
 		switch (opt) {
 		case 'd': driver  = optarg;       break;
 		case 'f': freq_hz = atof(optarg); break;
 		case 's': span_hz = atof(optarg); break;
 		case 'a': extra   = optarg;       break;
+		case 'v': verbose = true;         break;
 		case 'h': usage(argv[0]); return 0;
 		default:  usage(argv[0]); return 2;
 		}
@@ -224,6 +227,13 @@ int main(int argc, char **argv)
 	uint32_t fftfill = 0;
 	uint64_t last_ui = 0;
 
+	// Diagnostics (verbose mode).
+	uint64_t decim_samples = 0;
+	uint32_t frames_done   = 0;
+	uint32_t last_peak_bin = 0;
+	float    last_peak_db  = -200.0f;
+	float    last_floor_db = 0.0f;
+
 	printf("\033[2J");   // clear once at start
 
 	while (RUN) {
@@ -241,6 +251,8 @@ int main(int argc, char **argv)
 			if (!fir_push(&fir, rxbuf[i], &dout))
 				continue;
 
+			decim_samples++;
+
 			// (b) drive the tone pool / decoders every decimated sample.
 			tones_push(&pool, dout, t);
 
@@ -252,22 +264,50 @@ int main(int argc, char **argv)
 			fftfill = 0;
 
 			fftwf_execute(plan);
+			float pmax = -200.0f; uint32_t pbin = 0;
 			for (uint32_t k = 0; k < fftn; k++) {
 				float re = fout[k][0], im = fout[k][1];
 				magdb[k] = 10.0f * log10f(re * re + im * im + 1e-12f);
+				if (magdb[k] > pmax) { pmax = magdb[k]; pbin = k; }
 			}
+			frames_done++;
+			last_peak_bin = pbin;
+			last_peak_db  = pmax;
+			last_floor_db = det.bins ? det.bins[pbin].floor_db : 0.0f;
 
 			uint32_t nev = detect_frame(&det, magdb, events, DET_MAX_EVENTS);
 			for (uint32_t e = 0; e < nev; e++) {
-				if (events[e].spawned)
-					tones_spawn(&pool, events[e].freq_hz, events[e].bin);
-				else
+				if (events[e].spawned) {
+					tone *nt = tones_spawn(&pool, events[e].freq_hz, events[e].bin, t);
+					if (verbose)
+						fprintf(stderr, "[EVENT] SPAWN bin %u %.3fkHz -> %s\n",
+						        events[e].bin, events[e].freq_hz / 1000.0,
+						        nt ? "slot ok" : "POOL FULL/null");
+				} else {
 					tones_evict(&pool, events[e].bin);
+					if (verbose)
+						fprintf(stderr, "[EVENT] retire bin %u %.3fkHz\n",
+						        events[e].bin, events[e].freq_hz / 1000.0);
+				}
 			}
 		}
 
 		if (t - last_ui >= UI_INTERVAL_MS) {
-			ui_render(&pool, freq_hz, t);
+			if (verbose) {
+				uint32_t live = 0;
+				for (uint32_t i = 0; i < pool.cap; i++)
+					if (pool.items[i].used) live++;
+				int32_t k = (int32_t)last_peak_bin;
+				if (last_peak_bin >= fftn / 2) k -= (int32_t)fftn;
+				double peak_hz = freq_hz + (double)k * work_rate / (double)fftn;
+				fprintf(stderr,
+				    "smp=%llu frm=%u peak=%.3fkHz %.1fdB floor=%.1fdB d=%.1fdB tones=%u\n",
+				    (unsigned long long)decim_samples, frames_done,
+				    peak_hz / 1000.0, last_peak_db, last_floor_db,
+				    last_peak_db - last_floor_db, live);
+			} else {
+				ui_render(&pool, freq_hz, t);
+			}
 			last_ui = t;
 		}
 	}
