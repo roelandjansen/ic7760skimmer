@@ -166,10 +166,11 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 			t->last_activity_ms = now_ms;
 	}
 
-	// Silence eviction.
-	for (uint32_t i = 0; i < p->cap; i++) {
-		tone *t = &p->items[i];
-		if (t->used && now_ms - t->last_activity_ms > TONE_SILENCE_MS)
-			tones_evict(p, t->bin);
-	}
+	// NOTE: tone lifecycle (spawn AND retire) is owned solely by detection,
+	// which retires a tone when its bin's signal is gone and clears the bin's
+	// detection state at the same time. The pool deliberately does NOT run an
+	// independent silence timer here: two competing eviction authorities could
+	// desync (detector bin marked active with no tone in the pool, or vice
+	// versa), which would block re-detection on that frequency. Eviction
+	// happens only via tones_evict() called from the detection retire event.
 }

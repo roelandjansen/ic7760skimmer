@@ -105,10 +105,22 @@ uint32_t detect_frame(detector *d, const float *mag_db,
 		det_bin *b = &d->bins[i];
 		float m = mag_db[i];
 
-		if (m > b->floor_db)
-			b->floor_db += (m - b->floor_db) * FLOOR_UP;
-		else
-			b->floor_db += (m - b->floor_db) * FLOOR_DOWN;
+		// Update the floor ONLY from magnitudes that look like noise -- i.e.
+		// within the detection threshold of the current floor. When the bin is
+		// clearly in signal (magnitude well above floor), the floor is frozen.
+		// This makes the floor immune to transmissions: no matter how often or
+		// how long a frequency is keyed, repeated signal never drags the floor
+		// up, so detection behaves identically on every transmission rather
+		// than drifting with the operator's rhythm.
+		float over_db = m - b->floor_db;
+		if (over_db < (float)DET_SNR_DB) {
+			// Noise (or key-up gap): track it. Rise slowly, fall moderately.
+			if (m > b->floor_db)
+				b->floor_db += (m - b->floor_db) * FLOOR_UP;
+			else
+				b->floor_db += (m - b->floor_db) * FLOOR_DOWN;
+		}
+		// else: in signal -> floor frozen this frame.
 
 		float excess = m - b->floor_db;
 		if (excess < 0.0f)
@@ -211,6 +223,11 @@ uint32_t detect_frame(detector *d, const float *mag_db,
 			continue;
 		if (b->level < stay || b->activity <= DET_RETIRE_LEVEL) {
 			b->active = false;
+			// Clear residual detection state so the next transmission on this
+			// frequency starts clean rather than from a half-decayed level/
+			// accumulator (which made re-detection depend on inter-CQ timing).
+			b->level    = 0.0f;
+			b->activity = 0.0f;
 			if (nev < max_ev) {
 				ev[nev].freq_hz = bin_to_hz(d, k);
 				ev[nev].bin     = k;
