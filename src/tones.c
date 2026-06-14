@@ -98,15 +98,29 @@ tone *tones_find(tone_pool *p, uint32_t bin)
 	return best;
 }
 
-tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
+tone *tones_observe_peak(tone_pool *p, double freq_hz, uint32_t bin,
+                         uint64_t frame, uint64_t now_ms)
 {
 	tone *existing = tones_find(p, bin);
 	if (existing) {
-		// Same signal whose peak wandered: keep it centred on the current peak
-		// for an accurate displayed frequency, but do NOT reset its decoder or
-		// Goertzel -- the decode in progress continues uninterrupted.
-		existing->freq_hz = freq_hz;
-		existing->bin     = bin;
+		// Existing signal seen again this frame: re-centre on the current peak
+		// and mark it seen.
+		existing->freq_hz         = freq_hz;
+		existing->bin             = bin;
+		existing->last_seen_frame = frame;
+		// If it had gone stale (its prior signal ended, only silence/garbage
+		// followed) this is really a NEW call arriving on a recently-used
+		// frequency: reset the decoder for a clean copy.
+		if (now_ms - existing->last_activity_ms > TONE_STALE_MS) {
+			cw_decode_init(&existing->dec, p->env_rate_hz);
+			goertzel_set(&existing->g, freq_hz - p->center_hz,
+			             p->work_rate, p->goertzel_n);
+			existing->text[0]       = '\0';
+			existing->text_len      = 0;
+			existing->decoded_chars = 0;
+			existing->spawn_ms      = now_ms;
+			existing->last_activity_ms = now_ms;
+		}
 		return existing;
 	}
 
@@ -115,11 +129,12 @@ tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
 		if (t->used)
 			continue;
 		memset(t, 0, sizeof(*t));
-		t->used    = true;
-		t->freq_hz = freq_hz;
-		t->bin     = bin;
-		t->spawn_ms         = now_ms;
-		t->last_activity_ms = now_ms;     // born now; do not evict immediately
+		t->used            = true;
+		t->freq_hz         = freq_hz;
+		t->bin             = bin;
+		t->spawn_ms        = now_ms;
+		t->last_activity_ms = now_ms;
+		t->last_seen_frame = frame;
 		goertzel_set(&t->g, freq_hz - p->center_hz, p->work_rate, p->goertzel_n);
 		cw_decode_init(&t->dec, p->env_rate_hz);
 		return t;
@@ -127,16 +142,29 @@ tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
 	return NULL;            // pool full
 }
 
-void tones_evict(tone_pool *p, uint32_t bin)
+//
+// Flush and drop one tone.
+//
+
+static void tone_drop(tone *t)
 {
-	tone *t = tones_find(p, bin);
-	if (!t)
-		return;
-	// Flush any pending decoded character before dropping the tone.
 	for (char c = cw_decode_flush(&t->dec); c; c = cw_decode_push(&t->dec, 0.0f))
 		if (t->text_len < TONE_TEXT_LEN - 1)
 			t->text[t->text_len++] = c;
 	t->used = false;
+}
+
+void tones_retire_unseen(tone_pool *p, uint64_t frame, uint32_t max_unseen)
+{
+	for (uint32_t i = 0; i < p->cap; i++) {
+		tone *t = &p->items[i];
+		if (!t->used)
+			continue;
+		// frame counter is monotonic; guard against underflow on first frames.
+		if (frame >= t->last_seen_frame
+		    && frame - t->last_seen_frame > max_unseen)
+			tone_drop(t);
+	}
 }
 
 //
@@ -178,7 +206,7 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 		float fed = (float)mag;
 		bool established = t->dec.mark_level > 4.0f * t->dec.noise_level
 		                && t->dec.mark_level > 1e-6f;
-		if (established && (float)mag < 0.25f * t->dec.mark_level)
+		if (established && (float)mag < 0.5f * t->dec.mark_level)
 			fed = 0.0f;                       // treat as clean silence
 
 		char c = cw_decode_push(&t->dec, fed);
@@ -192,7 +220,7 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 		// NOT on post-signal noise. This lets the tone go quiet when the signal
 		// stops so detection retires it normally instead of the noise tail
 		// keeping it alive in a garbage-producing limbo.
-		if (established && (float)mag > 0.5f * t->dec.mark_level)
+		if (established && (float)mag > 0.8f * t->dec.mark_level)
 			t->last_activity_ms = now_ms;
 	}
 

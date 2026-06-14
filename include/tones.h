@@ -49,6 +49,14 @@
 #define TONE_MIN_CHARS     4       // chars within grace to be considered real
 
 //
+// A tone with no genuine keying activity for this long is "stale": its prior
+// signal ended. A detection re-spawn matching a stale tone is a NEW call on a
+// recently-used frequency, so the decoder is reset for a clean copy.
+//
+
+#define TONE_STALE_MS      1500
+
+//
 // One single-bin complex DFT per tone (Goertzel-style block estimator),
 // retuned to the tone's signed offset within the baseband slice. Complex so
 // that offsets above and below band centre are distinguished.
@@ -80,7 +88,8 @@ typedef struct {
 	uint64_t spawn_ms;              // when the tone was created
 	uint32_t decoded_chars;         // count of real chars produced
 	double   snr_db;                // last detection SNR, for UI
-	uint64_t last_activity_ms;      // for silence eviction
+	uint64_t last_activity_ms;      // genuine-keying timestamp
+	uint64_t last_seen_frame;       // last detection frame a peak matched this
 } tone;
 
 //
@@ -103,24 +112,35 @@ typedef struct {
 void tones_init(tone_pool *p, double center_hz, double work_rate, double span_hz);
 
 //
-// Spawn / find / evict, keyed by FFT bin.
+// Stateless reconciliation against the detector's reported peaks. The tone pool
+// is the single source of truth for which tones exist; there is no detector-side
+// active flag to desync.
+//
+// tones_observe_peak: a peak was reported this frame at (freq_hz, bin). If a
+//   tone exists within bin tolerance, mark it seen this frame (and re-centre /
+//   reset-if-stale). Otherwise spawn a new tone. `frame` is the current
+//   detection frame counter; `now_ms` the wall clock.
+//
+// tones_retire_unseen: retire any tone not matched by a peak for more than
+//   `max_unseen` frames (its signal is gone). Flushes pending decode.
 //
 
-tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms);
+tone *tones_observe_peak(tone_pool *p, double freq_hz, uint32_t bin,
+                         uint64_t frame, uint64_t now_ms);
+void  tones_retire_unseen(tone_pool *p, uint64_t frame, uint32_t max_unseen);
+
 tone *tones_find(tone_pool *p, uint32_t bin);
-void  tones_evict(tone_pool *p, uint32_t bin);
 
 //
-// Feed one baseband complex sample to all live tones. Decoded characters are
-// appended to each tone's rolling text. now_ms drives silence eviction.
+// Feed one baseband complex sample to all live tones; decoded characters are
+// appended to each tone's rolling text.
 //
 
 void tones_push(tone_pool *p, float complex sample, uint64_t now_ms);
 
 //
 // Cull false spawns: tones that passed the grace period without becoming real
-// CW (locked + enough resolved chars). Writes the culled bins into culled_bins
-// (so the caller can release them in the detector) and returns the count.
+// CW (locked + enough resolved chars).
 //
 
 uint32_t tones_cull(tone_pool *p, uint64_t now_ms,

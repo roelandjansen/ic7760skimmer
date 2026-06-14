@@ -49,6 +49,7 @@
 #define READ_CHUNK           16384
 #define FIR_TAPS             127
 #define DET_MAX_EVENTS       64
+#define DET_UNSEEN_FRAMES    12     // retire a tone unseen by peaks this long
 #define UI_INTERVAL_MS       150
 
 static volatile sig_atomic_t RUN = 1;
@@ -202,13 +203,23 @@ int main(int argc, char **argv)
 	fftwf_complex  *fin    = fftwf_malloc(sizeof(fftwf_complex) * fftn);
 	fftwf_complex  *fout   = fftwf_malloc(sizeof(fftwf_complex) * fftn);
 	float          *magdb  = malloc(fftn * sizeof(*magdb));
-	det_event       events[DET_MAX_EVENTS];
+	det_peak        peaks[DET_MAX_EVENTS];
+	uint64_t        frame_no = 0;
 	if (!win || !fin || !fout || !magdb) {
 		fprintf(stderr, "alloc failed\n");
 		return 1;
 	}
-	for (uint32_t i = 0; i < fftn; i++)
-		win[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * i / (fftn - 1)));
+	// 4-term Blackman-Harris window. Its ~-92 dB sidelobes (vs Hann's ~-31 dB)
+	// confine a strong carrier to a few bins instead of letting its spectral
+	// leakage ring across the whole slice above the detection threshold, which
+	// was spawning many junk tones on one strong signal's sidelobes.
+	for (uint32_t i = 0; i < fftn; i++) {
+		double x = 2.0 * M_PI * i / (fftn - 1);
+		win[i] = (float)(0.35875
+		               - 0.48829 * cos(x)
+		               + 0.14128 * cos(2.0 * x)
+		               - 0.01168 * cos(3.0 * x));
+	}
 	fftwf_plan plan = fftwf_plan_dft_1d((int)fftn, fin, fout, FFTW_FORWARD, FFTW_MEASURE);
 
 	//
@@ -228,11 +239,6 @@ int main(int argc, char **argv)
 	uint64_t last_ui = 0;
 
 	// Diagnostics (verbose mode).
-	uint64_t decim_samples = 0;
-	uint32_t frames_done   = 0;
-	uint32_t last_peak_bin = 0;
-	float    last_peak_db  = -200.0f;
-	float    last_floor_db = 0.0f;
 
 	printf("\033[2J");   // clear once at start
 
@@ -251,7 +257,6 @@ int main(int argc, char **argv)
 			if (!fir_push(&fir, rxbuf[i], &dout))
 				continue;
 
-			decim_samples++;
 
 			// (b) drive the tone pool / decoders every decimated sample.
 			tones_push(&pool, dout, t);
@@ -264,69 +269,52 @@ int main(int argc, char **argv)
 			fftfill = 0;
 
 			fftwf_execute(plan);
-			float pmax = -200.0f; uint32_t pbin = 0;
 			for (uint32_t k = 0; k < fftn; k++) {
 				float re = fout[k][0], im = fout[k][1];
 				magdb[k] = 10.0f * log10f(re * re + im * im + 1e-12f);
-				if (magdb[k] > pmax) { pmax = magdb[k]; pbin = k; }
 			}
-			frames_done++;
-			last_peak_bin = pbin;
-			last_peak_db  = pmax;
-			last_floor_db = det.bins ? det.bins[pbin].floor_db : 0.0f;
 
-			uint32_t nev = detect_frame(&det, magdb, events, DET_MAX_EVENTS);
-			for (uint32_t e = 0; e < nev; e++) {
-				if (events[e].spawned) {
-					tone *nt = tones_spawn(&pool, events[e].freq_hz, events[e].bin, t);
-					if (verbose)
-						fprintf(stderr, "[EVENT] SPAWN bin %u %.3fkHz -> %s\n",
-						        events[e].bin, events[e].freq_hz / 1000.0,
-						        nt ? "slot ok" : "POOL FULL/null");
-				} else {
-					tones_evict(&pool, events[e].bin);
-					if (verbose)
-						fprintf(stderr, "[EVENT] retire bin %u %.3fkHz\n",
-						        events[e].bin, events[e].freq_hz / 1000.0);
-				}
-			}
+			// Stateless reconciliation: the detector reports the current signal
+			// peaks; the pool (single source of truth) is updated against them.
+			frame_no++;
+			uint32_t np = detect_frame(&det, magdb, peaks, DET_MAX_EVENTS);
+			for (uint32_t pk = 0; pk < np; pk++)
+				tones_observe_peak(&pool, peaks[pk].freq_hz, peaks[pk].bin,
+				                   frame_no, t);
+			// Retire tones not backed by a peak for a short while (signal gone).
+			tones_retire_unseen(&pool, frame_no, DET_UNSEEN_FRAMES);
 		}
 
 		if (t - last_ui >= UI_INTERVAL_MS) {
-			// Cull false spawns (noise/birdies that never became real CW) and
-			// release their bins in the detector so it and the pool stay synced.
+			// Cull false spawns (noise/birdies that never became real CW).
 			uint32_t culled[DET_MAX_EVENTS];
 			uint32_t nc = tones_cull(&pool, t, culled, DET_MAX_EVENTS);
-			for (uint32_t c = 0; c < nc; c++) {
-				detect_clear_bin(&det, culled[c]);
-				if (verbose)
+			if (verbose)
+				for (uint32_t c = 0; c < nc; c++)
 					fprintf(stderr, "[CULL] bin %u (never locked)\n", culled[c]);
-			}
 
 			if (verbose) {
 				uint32_t live = 0;
 				for (uint32_t i = 0; i < pool.cap; i++)
 					if (pool.items[i].used) live++;
-				int32_t k = (int32_t)last_peak_bin;
-				if (last_peak_bin >= fftn / 2) k -= (int32_t)fftn;
-				double peak_hz = freq_hz + (double)k * work_rate / (double)fftn;
-				fprintf(stderr,
-				    "smp=%llu frm=%u peak=%.3fkHz %.1fdB floor=%.1fdB d=%.1fdB tones=%u\n",
-				    (unsigned long long)decim_samples, frames_done,
-				    peak_hz / 1000.0, last_peak_db, last_floor_db,
-				    last_peak_db - last_floor_db, live);
-				// Per-tone internals: why is a present tone not showing text?
-				for (uint32_t i = 0; i < pool.cap; i++) {
-					tone *tt = &pool.items[i];
-					if (!tt->used)
-						continue;
-					fprintf(stderr,
-					    "   tone bin=%u %.3fkHz st=%s wpm=%.1f chars=%u mark=%.3f noise=%.3f age=%llums txt='%s'\n",
-					    tt->bin, tt->freq_hz / 1000.0,
-					    tt->dec.state == DEC_LOCKED ? "LK" : "..",
-					    tt->dec.wpm, tt->decoded_chars,
-					    tt->dec.mark_level, tt->dec.noise_level,
-					    (unsigned long long)(t - tt->spawn_ms), tt->text);
+
+				// Print only when the tone count changes, so the log shows
+				// transitions (spawn/retire/clear) instead of a flood.
+				static uint32_t prev_live = 0xffffffff;
+				if (live != prev_live) {
+					fprintf(stderr, "[%llus] tones=%u\n",
+					        (unsigned long long)(t / 1000), live);
+					for (uint32_t i = 0; i < pool.cap; i++) {
+						tone *tt = &pool.items[i];
+						if (!tt->used)
+							continue;
+						fprintf(stderr,
+						    "    tone bin=%u %.3fkHz st=%s wpm=%.1f chars=%u txt='%s'\n",
+						    tt->bin, tt->freq_hz / 1000.0,
+						    tt->dec.state == DEC_LOCKED ? "LK" : "..",
+						    tt->dec.wpm, tt->decoded_chars, tt->text);
+					}
+					prev_live = live;
 				}
 			} else {
 				ui_render(&pool, freq_hz, t);

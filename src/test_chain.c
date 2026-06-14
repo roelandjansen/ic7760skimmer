@@ -25,7 +25,7 @@ int main(void)
 
 	tone_pool pool;
 	tones_init(&pool, freq, work_rate, span);
-	tone *t = tones_spawn(&pool, freq + f_off, 44, 0);
+	tone *t = tones_observe_peak(&pool, freq + f_off, 44, 1, 0);
 	if (!t) {
 		printf("FAIL: spawn returned null\n");
 		return 1;
