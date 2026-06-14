@@ -26,7 +26,27 @@
 
 #define TONE_POOL_CAP      64      // hard ceiling on simultaneous tones
 #define TONE_TEXT_LEN      96      // rolling decoded-text ring per tone
-#define TONE_SILENCE_MS    3000    // evict a tone silent this long
+
+//
+// A signal's FFT peak can wander by a bin or two during a transmission (energy
+// shifting between adjacent bins, slight drift). Tones are therefore matched to
+// detection events within this bin tolerance rather than by exact bin, so a
+// wandering peak updates the existing tone instead of spawning a duplicate or
+// leaking the pool slot on retire.
+//
+
+#define TONE_BIN_TOLERANCE 4
+
+//
+// False-spawn cull. A tone that fails to produce real CW within a grace period
+// is a noise/birdie spawn, not a signal. If it has not LOCKED and produced at
+// least a few decoded characters by TONE_GRACE_MS after spawning, it is culled.
+// This keeps band noise and transient birdies from filling the table with
+// phantom tones that never decode anything.
+//
+
+#define TONE_GRACE_MS      4000    // time to prove itself as real CW
+#define TONE_MIN_CHARS     4       // chars within grace to be considered real
 
 //
 // One single-bin complex DFT per tone (Goertzel-style block estimator),
@@ -57,6 +77,8 @@ typedef struct {
 	char     text[TONE_TEXT_LEN];   // rolling decoded text
 	uint32_t text_len;
 
+	uint64_t spawn_ms;              // when the tone was created
+	uint32_t decoded_chars;         // count of real chars produced
 	double   snr_db;                // last detection SNR, for UI
 	uint64_t last_activity_ms;      // for silence eviction
 } tone;
@@ -94,5 +116,14 @@ void  tones_evict(tone_pool *p, uint32_t bin);
 //
 
 void tones_push(tone_pool *p, float complex sample, uint64_t now_ms);
+
+//
+// Cull false spawns: tones that passed the grace period without becoming real
+// CW (locked + enough resolved chars). Writes the culled bins into culled_bins
+// (so the caller can release them in the detector) and returns the count.
+//
+
+uint32_t tones_cull(tone_pool *p, uint64_t now_ms,
+                    uint32_t *culled_bins, uint32_t max_culled);
 
 #endif // TONES_H

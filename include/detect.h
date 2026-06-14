@@ -30,9 +30,9 @@
 
 #define DET_SNR_DB        8.0f    // dB above adaptive floor to count as signal
 #define DET_CHARGE        1.0f    // accumulator gain per over-threshold frame
-#define DET_DISCHARGE     0.3f    // accumulator loss per under-threshold frame
-#define DET_ACT_MAX       6.0f    // accumulator ceiling (bounds hold time)
-#define DET_SPAWN_LEVEL   3.0f    // activate a bin at/above this charge
+#define DET_DISCHARGE     0.5f    // accumulator loss per under-threshold frame
+#define DET_ACT_MAX       8.0f    // accumulator ceiling (bounds hold time)
+#define DET_SPAWN_LEVEL   5.0f    // activate a bin at/above this charge
 #define DET_RETIRE_LEVEL  0.5f    // deactivate a bin at/below this charge
 
 //
@@ -94,5 +94,13 @@ void detect_free(detector *d);
 
 uint32_t detect_frame(detector *d, const float *mag_db,
                       det_event *ev, uint32_t max_ev);
+
+//
+// Release a bin's active state. Called when the tone pool culls a tone that
+// the detector spawned (e.g. a noise spawn that never decoded real CW), so the
+// detector and pool stay in sync and the frequency can be re-detected cleanly.
+//
+
+void detect_clear_bin(detector *d, uint32_t bin);
 
 #endif // DETECT_H

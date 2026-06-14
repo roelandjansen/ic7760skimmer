@@ -81,17 +81,34 @@ void tones_init(tone_pool *p, double center_hz, double work_rate, double span_hz
 
 tone *tones_find(tone_pool *p, uint32_t bin)
 {
-	for (uint32_t i = 0; i < p->cap; i++)
-		if (p->items[i].used && p->items[i].bin == bin)
-			return &p->items[i];
-	return NULL;
+	// Nearest used tone within the bin tolerance (handles peak wander).
+	tone *best = NULL;
+	uint32_t best_d = TONE_BIN_TOLERANCE + 1;
+	for (uint32_t i = 0; i < p->cap; i++) {
+		if (!p->items[i].used)
+			continue;
+		uint32_t d = (p->items[i].bin > bin)
+		           ? p->items[i].bin - bin
+		           : bin - p->items[i].bin;
+		if (d <= TONE_BIN_TOLERANCE && d < best_d) {
+			best_d = d;
+			best = &p->items[i];
+		}
+	}
+	return best;
 }
 
 tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
 {
 	tone *existing = tones_find(p, bin);
-	if (existing)
+	if (existing) {
+		// Same signal whose peak wandered: keep it centred on the current peak
+		// for an accurate displayed frequency, but do NOT reset its decoder or
+		// Goertzel -- the decode in progress continues uninterrupted.
+		existing->freq_hz = freq_hz;
+		existing->bin     = bin;
 		return existing;
+	}
 
 	for (uint32_t i = 0; i < p->cap; i++) {
 		tone *t = &p->items[i];
@@ -101,6 +118,7 @@ tone *tones_spawn(tone_pool *p, double freq_hz, uint32_t bin, uint64_t now_ms)
 		t->used    = true;
 		t->freq_hz = freq_hz;
 		t->bin     = bin;
+		t->spawn_ms         = now_ms;
 		t->last_activity_ms = now_ms;     // born now; do not evict immediately
 		goertzel_set(&t->g, freq_hz - p->center_hz, p->work_rate, p->goertzel_n);
 		cw_decode_init(&t->dec, p->env_rate_hz);
@@ -152,8 +170,11 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 
 		// Feed the envelope magnitude to the decoder.
 		char c = cw_decode_push(&t->dec, (float)mag);
-		if (c)
+		if (c) {
 			text_append(t, c);
+			if (c != ' ' && c != '?')
+				t->decoded_chars++;       // count only real, resolved chars
+		}
 
 		// Keep the tone alive while there is signal activity, not only when a
 		// character completes. The decoder's mark/noise trackers define the
@@ -172,5 +193,29 @@ void tones_push(tone_pool *p, float complex sample, uint64_t now_ms)
 	// independent silence timer here: two competing eviction authorities could
 	// desync (detector bin marked active with no tone in the pool, or vice
 	// versa), which would block re-detection on that frequency. Eviction
-	// happens only via tones_evict() called from the detection retire event.
+	// happens only via tones_evict() called from the detection retire event,
+	// or via tones_cull() for false spawns (see below).
+}
+
+uint32_t tones_cull(tone_pool *p, uint64_t now_ms,
+                    uint32_t *culled_bins, uint32_t max_culled)
+{
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < p->cap; i++) {
+		tone *t = &p->items[i];
+		if (!t->used)
+			continue;
+		// Past the grace period and still not real CW (not locked, too few
+		// resolved characters)? It is a noise/birdie spawn -- cull it.
+		if (now_ms - t->spawn_ms < TONE_GRACE_MS)
+			continue;
+		if (t->dec.state == DEC_LOCKED && t->decoded_chars >= TONE_MIN_CHARS)
+			continue;                          // proven real, keep it
+
+		uint32_t bin = t->bin;
+		t->used = false;
+		if (n < max_culled)
+			culled_bins[n++] = bin;
+	}
+	return n;
 }

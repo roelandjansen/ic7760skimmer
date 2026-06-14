@@ -62,6 +62,23 @@ static double bin_to_hz(const detector *d, uint32_t bin)
 	return d->center_hz + (double)k * d->work_rate / (double)d->nbins;
 }
 
+void detect_clear_bin(detector *d, uint32_t bin)
+{
+	// Clear the active bin nearest the given bin within the peak guard (the
+	// active flag may sit a couple of bins off the tone's recorded bin after
+	// peak wander). Resetting level/activity lets the frequency re-detect.
+	uint32_t lo = (bin >= DET_PEAK_GUARD) ? bin - DET_PEAK_GUARD : 0;
+	uint32_t hi = (bin + DET_PEAK_GUARD < d->nbins) ? bin + DET_PEAK_GUARD
+	                                                : d->nbins - 1;
+	for (uint32_t j = lo; j <= hi; j++) {
+		if (d->bins[j].active) {
+			d->bins[j].active   = false;
+			d->bins[j].level    = 0.0f;
+			d->bins[j].activity = 0.0f;
+		}
+	}
+}
+
 uint32_t detect_frame(detector *d, const float *mag_db,
                       det_event *ev, uint32_t max_ev)
 {
@@ -157,24 +174,13 @@ uint32_t detect_frame(detector *d, const float *mag_db,
 	float stay  = (float)DET_SNR_DB * 0.5f;
 
 	// Clear active flags; pass 2 re-marks the bin holding each run's peak.
-	// Tones are keyed by their peak bin, so a run whose peak lands on the same
-	// bin as an existing tone is recognised as the same signal (no churn).
-	bool *prev_active = NULL;
-	// We avoid an allocation per frame by reusing the activity sign: instead,
-	// detect changes by comparing the new peak set against current active bins.
-
+	// Reconcile detected signal runs against active bins. b->active is the
+	// persistent "a tone exists near here" flag. Sweep A spawns new runs and
+	// re-centres existing ones onto their wandering peak; Sweep B retires bins
+	// whose neighbourhood has gone quiet.
 	uint32_t i = 0;
-	// Mark, in a scratch pass, which bins are run-peaks this frame.
-	// First, gather run peaks into a small stack-free scan.
-	(void)prev_active;
 
-	// Reconciliation strategy: build the set of peak bins for this frame; for
-	// each, if no tone is active within +/- DET_PEAK_GUARD, spawn one and mark
-	// it active. Then retire any active bin not near a current peak.
-	// To keep O(n) without allocation, we do it in two sweeps using b->active
-	// as the persistent "tone exists at/near here" flag.
-
-	// Sweep A: find run peaks and spawn where needed.
+	// Sweep A: find run peaks and spawn / re-centre.
 	while (i < d->nbins) {
 		// Skip until a run starts (level >= enter).
 		if (d->bins[i].level < enter) { i++; continue; }
@@ -195,15 +201,22 @@ uint32_t detect_frame(detector *d, const float *mag_db,
 		if (d->bins[peak].activity < DET_SPAWN_LEVEL)
 			continue;
 
-		// Is there already an active tone within this run (or its guard)?
-		bool covered = false;
-		uint32_t glo = (start >= DET_PEAK_GUARD) ? start - DET_PEAK_GUARD : 0;
-		uint32_t ghi = (end + DET_PEAK_GUARD < d->nbins) ? end + DET_PEAK_GUARD
-		                                                 : d->nbins;
-		for (uint32_t j = glo; j < ghi; j++)
-			if (d->bins[j].active) { covered = true; break; }
+		// Is there already an active bin within this run (or its guard)? The
+		// search WRAPS around the FFT array boundary: a signal at the tuned
+		// frequency sits at DC (bin 0) with skirts straddling bins 0..G and
+		// (N-G)..(N-1), which are opposite ends of the array. Without wrap-aware
+		// coverage those two halves would be seen as two runs and spawn two
+		// tones for one signal. Checking the guard modulo nbins keeps it single.
+		int active_bin = -1;
+		int gspan = (int)(end - start) + 2 * DET_PEAK_GUARD;
+		int gstart = (int)start - DET_PEAK_GUARD;
+		for (int off = 0; off < gspan; off++) {
+			uint32_t j = (uint32_t)((gstart + off + (int)d->nbins) % d->nbins);
+			if (d->bins[j].active) { active_bin = (int)j; break; }
+		}
 
-		if (!covered) {
+		if (active_bin < 0) {
+			// New signal: spawn at the peak.
 			d->bins[peak].active = true;
 			if (nev < max_ev) {
 				ev[nev].freq_hz = bin_to_hz(d, peak);
@@ -211,21 +224,39 @@ uint32_t detect_frame(detector *d, const float *mag_db,
 				ev[nev].spawned = true;
 				nev++;
 			}
+		} else if ((uint32_t)active_bin != peak) {
+			// Same signal, peak wandered: move the active flag to the new peak.
+			// Carry the accumulator/level so the signal stays "alive" and the
+			// old bin does not later trigger a spurious retire. No event: the
+			// tone (matched within bin tolerance) is unaffected.
+			d->bins[peak].active   = true;
+			d->bins[peak].activity = d->bins[active_bin].activity;
+			d->bins[peak].level    = d->bins[active_bin].level;
+			d->bins[active_bin].active   = false;
+			d->bins[active_bin].activity = 0.0f;
+			d->bins[active_bin].level    = 0.0f;
 		}
 	}
 
-	// Sweep B: retire active tones whose bin is no longer in any run (signal
-	// gone). A tone's bin must still be above the lower 'stay' level AND its
-	// accumulator above the retire level to survive.
+	// Sweep B: retire an active bin only when its whole neighbourhood has gone
+	// quiet -- not merely because the peak shifted off this exact bin. Checking
+	// the guard window prevents the wander-churn that would otherwise retire and
+	// respawn (and restart the decoder) repeatedly during one transmission.
 	for (uint32_t k = 0; k < d->nbins; k++) {
 		det_bin *b = &d->bins[k];
 		if (!b->active)
 			continue;
-		if (b->level < stay || b->activity <= DET_RETIRE_LEVEL) {
-			b->active = false;
-			// Clear residual detection state so the next transmission on this
-			// frequency starts clean rather than from a half-decayed level/
-			// accumulator (which made re-detection depend on inter-CQ timing).
+
+		// Still signal anywhere in the guard window? Wrap-aware, matching the
+		// circular FFT array (DC-centred signals straddle the 0/N-1 boundary).
+		bool nearby_signal = false;
+		for (int off = -DET_PEAK_GUARD; off <= DET_PEAK_GUARD; off++) {
+			uint32_t j = (uint32_t)(((int)k + off + (int)d->nbins) % d->nbins);
+			if (d->bins[j].level >= stay) { nearby_signal = true; break; }
+		}
+
+		if (!nearby_signal || b->activity <= DET_RETIRE_LEVEL) {
+			b->active   = false;
 			b->level    = 0.0f;
 			b->activity = 0.0f;
 			if (nev < max_ev) {

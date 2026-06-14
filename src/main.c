@@ -293,6 +293,16 @@ int main(int argc, char **argv)
 		}
 
 		if (t - last_ui >= UI_INTERVAL_MS) {
+			// Cull false spawns (noise/birdies that never became real CW) and
+			// release their bins in the detector so it and the pool stay synced.
+			uint32_t culled[DET_MAX_EVENTS];
+			uint32_t nc = tones_cull(&pool, t, culled, DET_MAX_EVENTS);
+			for (uint32_t c = 0; c < nc; c++) {
+				detect_clear_bin(&det, culled[c]);
+				if (verbose)
+					fprintf(stderr, "[CULL] bin %u (never locked)\n", culled[c]);
+			}
+
 			if (verbose) {
 				uint32_t live = 0;
 				for (uint32_t i = 0; i < pool.cap; i++)
@@ -305,6 +315,19 @@ int main(int argc, char **argv)
 				    (unsigned long long)decim_samples, frames_done,
 				    peak_hz / 1000.0, last_peak_db, last_floor_db,
 				    last_peak_db - last_floor_db, live);
+				// Per-tone internals: why is a present tone not showing text?
+				for (uint32_t i = 0; i < pool.cap; i++) {
+					tone *tt = &pool.items[i];
+					if (!tt->used)
+						continue;
+					fprintf(stderr,
+					    "   tone bin=%u %.3fkHz st=%s wpm=%.1f chars=%u mark=%.3f noise=%.3f age=%llums txt='%s'\n",
+					    tt->bin, tt->freq_hz / 1000.0,
+					    tt->dec.state == DEC_LOCKED ? "LK" : "..",
+					    tt->dec.wpm, tt->decoded_chars,
+					    tt->dec.mark_level, tt->dec.noise_level,
+					    (unsigned long long)(t - tt->spawn_ms), tt->text);
+				}
 			} else {
 				ui_render(&pool, freq_hz, t);
 			}
