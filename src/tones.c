@@ -142,17 +142,6 @@ tone *tones_observe_peak(tone_pool *p, double freq_hz, uint32_t bin,
 	return NULL;            // pool full
 }
 
-//
-// Flush and drop one tone.
-//
-
-static void tone_drop(tone *t)
-{
-	for (char c = cw_decode_flush(&t->dec); c; c = cw_decode_push(&t->dec, 0.0f))
-		if (t->text_len < TONE_TEXT_LEN - 1)
-			t->text[t->text_len++] = c;
-	t->used = false;
-}
 
 void tones_retire_unseen(tone_pool *p, uint64_t frame, uint32_t max_unseen)
 {
@@ -163,7 +152,7 @@ void tones_retire_unseen(tone_pool *p, uint64_t frame, uint32_t max_unseen)
 		// frame counter is monotonic; guard against underflow on first frames.
 		if (frame >= t->last_seen_frame
 		    && frame - t->last_seen_frame > max_unseen)
-			tone_drop(t);
+			t->used = false;
 	}
 }
 

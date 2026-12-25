@@ -1,0 +1,5 @@
+*.o
+*.d
+/skimmer
+/test_decode
+/test_chain

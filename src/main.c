@@ -17,6 +17,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <SoapySDR/Device.h>
+#include <SoapySDR/Errors.h>
 #include <SoapySDR/Formats.h>
 
 #include <fftw3.h>
@@ -44,7 +45,9 @@
 #define DEFAULT_DRIVER       "ic7760iq"
 #define DEFAULT_FREQ_HZ      14025000.0
 #define DEFAULT_SPAN_HZ      10000.0
+#define MIN_SPAN_HZ          100.0
 #define MAX_SPAN_HZ          96000.0
+#define MAX_FREQ_HZ          1e11
 #define TARGET_HZ_PER_BIN    10.0
 #define READ_CHUNK           16384
 #define FIR_TAPS             127
@@ -53,7 +56,7 @@
 #define UI_INTERVAL_MS       150
 
 static volatile sig_atomic_t RUN = 1;
-static void on_sigint(int s) { (void)s; RUN = 0; }
+static void on_stop(int s) { (void)s; RUN = 0; }
 
 //
 // Monotonic milliseconds for age/eviction/UI cadence.
@@ -99,8 +102,8 @@ static void usage(const char *me)
 	printf("usage: %s [opts]\n", me);
 	printf("  -d DRIVER   Soapy driver (default: %s)\n", DEFAULT_DRIVER);
 	printf("  -f HZ       centre frequency (default: %.0f)\n", DEFAULT_FREQ_HZ);
-	printf("  -s HZ       span / decode width (default: %.0f, max %.0f)\n",
-	       DEFAULT_SPAN_HZ, MAX_SPAN_HZ);
+	printf("  -s HZ       span / decode width (default: %.0f, %.0f to %.0f)\n",
+	       DEFAULT_SPAN_HZ, MIN_SPAN_HZ, MAX_SPAN_HZ);
 	printf("  -a K=V      extra Soapy device arg (e.g. band=sub)\n");
 	printf("  -v          verbose diagnostics to stderr (no table)\n");
 	printf("  -h          this help\n");
@@ -126,10 +129,20 @@ int main(int argc, char **argv)
 		default:  usage(argv[0]); return 2;
 		}
 	}
+	// Written so that a NaN fails too.
+	if (!(span_hz >= MIN_SPAN_HZ)) {
+		fprintf(stderr, "-s: span must be at least %.0f Hz\n", MIN_SPAN_HZ);
+		return 2;
+	}
 	if (span_hz > MAX_SPAN_HZ)
 		span_hz = MAX_SPAN_HZ;
+	if (!(freq_hz > 0.0 && freq_hz <= MAX_FREQ_HZ)) {
+		fprintf(stderr, "-f: not a usable frequency\n");
+		return 2;
+	}
 
-	signal(SIGINT, on_sigint);
+	signal(SIGINT, on_stop);
+	signal(SIGTERM, on_stop);
 
 	//
 	// Open Soapy device by string.
@@ -221,6 +234,10 @@ int main(int argc, char **argv)
 		               - 0.01168 * cos(3.0 * x));
 	}
 	fftwf_plan plan = fftwf_plan_dft_1d((int)fftn, fin, fout, FFTW_FORWARD, FFTW_MEASURE);
+	if (!plan) {
+		fprintf(stderr, "fftwf_plan_dft_1d failed\n");
+		return 1;
+	}
 
 	//
 	// Soapy stream (CF32; driver converts from native CS16).
@@ -232,13 +249,21 @@ int main(int argc, char **argv)
 		fprintf(stderr, "setupStream: %s\n", SoapySDRDevice_lastError());
 		return 1;
 	}
-	SoapySDRDevice_activateStream(sdr, st, 0, 0, 0);
 
 	float complex *rxbuf = malloc(READ_CHUNK * sizeof(*rxbuf));
+	if (!rxbuf) {
+		fprintf(stderr, "alloc failed\n");
+		return 1;
+	}
+	int rc = SoapySDRDevice_activateStream(sdr, st, 0, 0, 0);
+	if (rc != 0) {
+		fprintf(stderr, "activateStream: %s\n", SoapySDR_errToStr(rc));
+		return 1;
+	}
+
 	uint32_t fftfill = 0;
 	uint64_t last_ui = 0;
-
-	// Diagnostics (verbose mode).
+	int      status  = 0;
 
 	printf("\033[2J");   // clear once at start
 
@@ -247,6 +272,14 @@ int main(int argc, char **argv)
 		int flags = 0; long long tns = 0;
 		int n = SoapySDRDevice_readStream(sdr, st, bufs, READ_CHUNK,
 		                                  &flags, &tns, 200000);
+		// A timeout, a gap or a damaged packet passes; any other error (the
+		// device is gone, the stream has ended) stays, so going on would spin.
+		if (n < 0 && n != SOAPY_SDR_TIMEOUT && n != SOAPY_SDR_OVERFLOW
+		    && n != SOAPY_SDR_CORRUPTION) {
+			fprintf(stderr, "\nreadStream: %s\n", SoapySDR_errToStr(n));
+			status = 1;
+			break;
+		}
 		if (n <= 0)
 			continue;
 
@@ -256,7 +289,6 @@ int main(int argc, char **argv)
 			float complex dout;
 			if (!fir_push(&fir, rxbuf[i], &dout))
 				continue;
-
 
 			// (b) drive the tone pool / decoders every decimated sample.
 			tones_push(&pool, dout, t);
@@ -338,5 +370,5 @@ int main(int argc, char **argv)
 	fir_free(&fir);
 	detect_free(&det);
 
-	return 0;
+	return status;
 }
