@@ -87,7 +87,6 @@ typedef struct {
 
 	uint64_t spawn_ms;              // when the tone was created
 	uint32_t decoded_chars;         // count of real chars produced
-	double   snr_db;                // last detection SNR, for UI
 	uint64_t last_activity_ms;      // genuine-keying timestamp
 	uint64_t last_seen_frame;       // last detection frame a peak matched this
 } tone;
